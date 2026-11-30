@@ -1,0 +1,571 @@
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from datetime import date, timedelta
+from typing import Any, Protocol, runtime_checkable
+
+class BibliotecaError(Exception):
+    """Base de todos los errores del dominio de la biblioteca.
+
+    Capturar BibliotecaError atrapa los rechazos de negocio y deja pasar los
+    errores de programacion (TypeError, AttributeError...), que si deben verse.
+    """
+
+class MaterialNoEncontradoError(BibliotecaError):
+    """El ISBN solicitado no está en el catálogo."""
+
+    def __init__(self, isbn: str) -> None:
+        super().__init__(f"ISBN {isbn} no está en el catálogo")
+        self.isbn = isbn
+
+class SinEjemplaresError(BibliotecaError):
+    """No quedan ejemplares (o licencias) del material solicitado."""
+
+    def __init__(self, titulo: str) -> None:
+        super().__init__(f"No hay ejemplares disponibles de {titulo}")
+        self.titulo = titulo
+
+class LimitePrestamosError(BibliotecaError):
+    """El usuario ya tiene el máximo de préstamos activos que su tipo permite."""
+
+    def __init__(self, usuario: Usuario, limite: int) -> None:
+        super().__init__(f"{usuario.nombre} alcanzó su límite de préstamos "
+                         f"({limite})")
+        self.usuario = usuario
+        self.limite = limite
+
+class PrestamoYaDevueltoError(BibliotecaError):
+    """Se intentó devolver un préstamo que ya estaba cerrado."""
+
+    def __init__(self, prestamo: Prestamo) -> None:
+        super().__init__(f"Préstamo de {prestamo.libro.titulo} ya devuelto "
+                         f"el {prestamo.fecha_devolucion_real}")
+        self.prestamo = prestamo
+
+class PoliticaMulta(ABC):
+    """Contrato de toda política de multa."""
+
+    @abstractmethod
+    def calcular(self, dias_retraso: int) -> int:
+        """Valor de la multa, en pesos, para los días de retraso dados."""
+
+class MultaPorDia(PoliticaMulta):
+    """Cobra un valor fijo por cada día de retraso."""
+
+    def __init__(self, valor_dia: int) -> None:
+        self.valor_dia = valor_dia
+
+    def calcular(self, dias_retraso: int) -> int:
+        return max(0, dias_retraso) * self.valor_dia
+
+class MultaConGracia(PoliticaMulta):
+    """Los primeros dias_gracia días de retraso no se cobran."""
+
+    def __init__(self, valor_dia: int, dias_gracia: int) -> None:
+        self.valor_dia = valor_dia
+        self.dias_gracia = dias_gracia
+
+    def calcular(self, dias_retraso: int) -> int:
+        return max(0, dias_retraso - self.dias_gracia) * self.valor_dia
+
+class SinMulta(PoliticaMulta):
+    """No cobra nada (por ejemplo, para usuarios sin política registrada)."""
+
+    def calcular(self, dias_retraso: int) -> int:
+        return 0
+
+SIN_MULTA = SinMulta()
+
+class Catalogo:
+    """Colección de materiales que existen por sí mismos (agregación)."""
+
+    def __init__(self) -> None:
+        self._materiales: dict[str, Material] = {}  # isbn -> Material
+
+    def agregar(self, material: Material) -> None:
+        """Agrega al catálogo un material que ya existe."""
+        self._materiales[material.isbn] = material
+
+    def buscar(self, isbn: str) -> Material:
+        """Devuelve el material con ese ISBN o lanza MaterialNoEncontradoError.
+
+        Traduce el KeyError técnico a un error del dominio; con raise ... from
+        la causa original queda guardada en error.__cause__.
+        """
+        try:
+            return self._materiales[isbn]
+        except KeyError as error:
+            raise MaterialNoEncontradoError(isbn) from error
+
+    def __len__(self) -> int:
+        return len(self._materiales)
+
+class Material(ABC):
+    """Clase base abstracta: lo común a todo material de la biblioteca."""
+
+    def __init__(self, titulo: str, autor: str, isbn: str,
+                 ejemplares_totales: int, **detalles) -> None:
+        self.titulo = titulo
+        self.autor = autor
+        self.isbn = isbn
+        self.ejemplares_totales = ejemplares_totales
+        self._ejemplares_disponibles = ejemplares_totales
+        self.detalles = detalles  # datos opcionales: editorial, año, categoría...
+
+    @property
+    def disponibles(self) -> int:
+        """Getter: cantidad actual de ejemplares (o licencias) disponibles."""
+        return self._ejemplares_disponibles
+
+    @disponibles.setter
+    def disponibles(self, valor: int) -> None:
+        """Setter: valida que el valor esté entre 0 y ejemplares_totales."""
+        if valor < 0 or valor > self.ejemplares_totales:
+            raise ValueError("disponibles debe estar entre 0 y ejemplares_totales")
+        self._ejemplares_disponibles = valor
+
+    def esta_disponible(self) -> bool:
+        """True si queda al menos un ejemplar disponible."""
+        return self.disponibles > 0
+
+    def prestar(self) -> None:
+        """Reduce en 1 los ejemplares disponibles o lanza SinEjemplaresError."""
+        if not self.esta_disponible():
+            raise SinEjemplaresError(self.titulo)
+        self.disponibles = self.disponibles - 1
+
+    def devolver(self) -> None:
+        """Aumenta en 1 los ejemplares disponibles de este material."""
+        self.disponibles = self.disponibles + 1
+
+    @abstractmethod
+    def dias_prestamo(self) -> int:
+        """Cantidad de días que puede prestarse este material."""
+
+    def __str__(self) -> str:
+        return f"{self.titulo} - {self.autor}"
+
+    def __repr__(self) -> str:
+        return (f"{type(self).__name__}(título={self.titulo!r}, "
+                f"autor={self.autor!r}, isbn={self.isbn!r}, "
+                f"ejemplares_totales={self.ejemplares_totales!r})")
+
+class LibroFisico(Material):
+    """Libro en papel: además de lo común, tiene ubicación en el estante."""
+
+    def __init__(self, titulo, autor, isbn, ejemplares_totales,
+                 ubicacion="Sin asignar", **detalles):
+        super().__init__(titulo, autor, isbn, ejemplares_totales, **detalles)
+        self.ubicacion = ubicacion
+
+    def dias_prestamo(self) -> int:
+        """Un libro físico se presta por 14 días."""
+        return 14
+
+    def __str__(self) -> str:
+        return f"{super().__str__()} [Fisico, estante {self.ubicacion}]"
+
+
+class RecursoDigital(Material):
+    """Recurso en línea: además de lo común, tiene formato y enlace de acceso."""
+
+    def __init__(self, titulo, autor, isbn, ejemplares_totales,
+                 formato="PDF", url="", **detalles):
+        super().__init__(titulo, autor, isbn, ejemplares_totales, **detalles)
+        self.formato = formato
+        self.url = url
+
+    def dias_prestamo(self) -> int:
+        """Un recurso digital se presta por 7 días."""
+        return 7
+
+    def __str__(self) -> str:
+        return f"{super().__str__()} [Digital, {self.formato}]"
+
+class LibroHibrido(LibroFisico, RecursoDigital):
+    """Libro que existe en papel y en digital a la vez (herencia múltiple)."""
+
+    def dias_prestamo(self) -> int:
+        """Se aplica el plazo más corto de los dos padres."""
+        return min(LibroFisico.dias_prestamo(self),
+                   RecursoDigital.dias_prestamo(self))
+
+class Usuario(ABC):
+    """Base abstracta: identidad del usuario y su límite de préstamos.
+
+    La multa ya NO vive aquí: es una política externa (PoliticaMulta), así
+    Usuario tiene una sola razon para cambiar.
+    """
+
+    def __init__(self, nombre: str, codigo_estudiantil: str) -> None:
+        if not self.es_codigo_valido(codigo_estudiantil):
+            # dato de entrada inválido: es un error de quien llama, no una
+            # regla de negocio, por eso es ValueError y no BibliotecaError
+            raise ValueError(f"código estudiantil inválido: "
+                             f"{codigo_estudiantil!r} (deben ser 10 dígitos)")
+        self.nombre = nombre
+        self._codigo_estudiantil = codigo_estudiantil
+
+    @property
+    def codigo_estudiantil(self):
+        """Solo lectura: el código no debería cambiar tras crear el usuario."""
+        return self._codigo_estudiantil
+
+    @property
+    def tipo(self) -> str:
+        """Tipo de usuario, tomado del nombre de la clase (estudiante, docente...)."""
+        return type(self).__name__.lower()
+
+    @staticmethod
+    def es_codigo_valido(codigo: str) -> bool:
+        """Valida un código (10 dígitos) sin necesitar un Usuario creado."""
+        return isinstance(codigo, str) and codigo.isdigit() and len(codigo) == 10
+
+    @abstractmethod
+    def limite_prestamos(self) -> int:
+        """Cantidad máxima de préstamos activos al mismo tiempo."""
+
+    def __str__(self) -> str:
+        return f"{self.nombre} ({self.tipo})"
+
+    def __repr__(self) -> str:
+        return (f"{type(self).__name__}(nombre={self.nombre!r}, "
+                f"codigo_estudiantil={self.codigo_estudiantil!r})")
+
+class Estudiante(Usuario):
+    """Estudiante: 3 préstamos a la vez."""
+
+    def limite_prestamos(self) -> int:
+        return 3
+
+class Docente(Usuario):
+    """Docente: 5 préstamos a la vez."""
+
+    def limite_prestamos(self) -> int:
+        return 5
+
+class Externo(Usuario):
+    """Persona externa: 1 préstamo a la vez."""
+
+    def limite_prestamos(self) -> int:
+        return 1
+
+class Investigador(Usuario):
+    """Investigador: 10 préstamos a la vez."""
+
+    def limite_prestamos(self) -> int:
+        return 10
+
+class Prestamo:
+    """Relaciona un material con un Usuario en un momento dado."""
+
+    def __init__(self, libro: Material, usuario: Usuario, fecha_inicio: date,
+                 fecha_devolucion_esperada: date) -> None:
+        self.libro = libro
+        self.usuario = usuario
+        self.fecha_inicio = fecha_inicio
+        self.fecha_devolucion_esperada = fecha_devolucion_esperada
+        self.fecha_devolucion_real: date | None = None  # se llena al devolver
+
+    @classmethod
+    def registrar_hoy(cls, libro: Material, usuario: Usuario,
+                      dias_prestamo: int | None = None) -> Prestamo:
+        """Registra hoy el préstamo de cualquier Material.
+
+        Si no se fuerza un plazo, el propio material decide cuántos días se presta.
+        """
+        hoy = date.today()
+        if dias_prestamo is None:
+            dias_prestamo = libro.dias_prestamo()
+        return cls(libro, usuario, hoy, hoy + timedelta(days=dias_prestamo))
+
+    @property
+    def activo(self) -> bool:
+        """True mientras el préstamo no haya sido devuelto."""
+        return self.fecha_devolucion_real is None
+
+    def dias_retraso(self, fecha_real: date) -> int:
+        """Días de retraso frente a la fecha esperada (0 si llegó a tiempo)."""
+        return max(0, (fecha_real - self.fecha_devolucion_esperada).days)
+
+    def registrar_devolucion(self, fecha_real: date) -> None:
+        """Marca el préstamo como devuelto en la fecha indicada."""
+        self.fecha_devolucion_real = fecha_real
+
+    def __str__(self) -> str:
+        return (f"{self.libro.titulo} prestado a {self.usuario.nombre}: "
+                f"del {self.fecha_inicio} al {self.fecha_devolucion_esperada}")
+
+
+class ComprobantePrestamo:
+    """Comprobante inmutable: una vez emitido, no puede alterarse."""
+
+    __slots__ = ("_libro_titulo", "_usuario_nombre",
+                 "_fecha_inicio", "_fecha_devolucion_esperada")
+
+    def __init__(self, prestamo):
+        self._libro_titulo = prestamo.libro.titulo
+        self._usuario_nombre = prestamo.usuario.nombre
+        self._fecha_inicio = prestamo.fecha_inicio
+        self._fecha_devolucion_esperada = prestamo.fecha_devolucion_esperada
+
+    # Propiedades de solo lectura (sin @setter): el comprobante no se edita.
+    @property
+    def libro_titulo(self):
+        return self._libro_titulo
+
+    @property
+    def usuario_nombre(self):
+        return self._usuario_nombre
+
+    @property
+    def fecha_inicio(self):
+        return self._fecha_inicio
+
+    @property
+    def fecha_devolucion_esperada(self):
+        return self._fecha_devolucion_esperada
+
+class Notificador(ABC):
+    """Interfaz: solo declara que se puede hacer (enviar), no cómo."""
+
+    @abstractmethod
+    def enviar(self, destinatario: str, mensaje: str) -> None:
+        """Envía el mensaje al destinatario."""
+
+class NotificadorConsola(Notificador):
+    """Aviso por consola."""
+
+    def enviar(self, destinatario: str, mensaje: str) -> None:
+        print(f"      [consola] Para {destinatario}: {mensaje}")
+
+class NotificadorCorreo(Notificador):
+    """Simula un correo guardando los mensajes en una bandeja de salida."""
+
+    def __init__(self) -> None:
+        self.bandeja_salida: list[tuple[str, str]] = []
+
+    def enviar(self, destinatario: str, mensaje: str) -> None:
+        self.bandeja_salida.append((destinatario, mensaje))
+
+@runtime_checkable
+class CanalNotificacion(Protocol):
+    """Forma que debe tener cualquier canal: un método enviar (sin exigir herencia)."""
+
+    def enviar(self, destinatario: str, mensaje: str) -> None: ...
+
+def _tipos_de_usuario() -> set[str]:
+    """Tipos válidos de usuario: el nombre en minúsculas de cada subclase."""
+    pendientes, tipos = list(Usuario.__subclasses__()), set()
+    while pendientes:
+        clase = pendientes.pop()
+        tipos.add(clase.__name__.lower())
+        pendientes.extend(clase.__subclasses__())
+    return tipos
+
+class Biblioteca:
+    """Coordina el préstamo y la devolución; todo lo demás lo recibe de afuera.
+
+    Colaboradores inyectados por el constructor (inversión de dependencias):
+      catálogo   -- donde se buscan los materiales,
+      canal      -- cualquier objeto con enviar(destinatario, mensaje),
+      políticas  -- diccionario tipo de usuario -> PoliticaMulta.
+    """
+
+    def __init__(self, nombre: str, catalogo: Catalogo,
+                 canal: CanalNotificacion,
+                 politicas: dict[str, PoliticaMulta]) -> None:
+        if not isinstance(canal, CanalNotificacion):
+            raise TypeError("el canal debe tener el método "
+                            "enviar(destinatario, mensaje)")
+        # Un tipo mal escrito ("becari0") no debe pasar en silencio: sin
+        # política propia, ese usuario no pagaría multa y nadie lo notaría.
+        desconocidos = set(politicas) - _tipos_de_usuario()
+        if desconocidos:
+            raise ValueError(
+                f"políticas para tipos de usuario inexistentes: "
+                f"{sorted(desconocidos)} (válidos: "
+                f"{sorted(_tipos_de_usuario())})")
+        self.nombre = nombre
+        self._catalogo = catalogo
+        self._canal = canal
+        self._politicas = politicas  # dict: tipo de usuario -> PoliticaMulta
+        self._prestamos: list[Prestamo] = []  # los crea y posee (composición)
+        # avisos que el canal no pudo enviar: (destinatario, mensaje, motivo)
+        self.avisos_fallidos: list[tuple[str, str, str]] = []
+
+    def _avisar(self, destinatario: str, mensaje: str) -> None:
+        """Avisa por el canal sin deshacer la operación ya registrada.
+
+        El canal es un colaborador externo (correo, SMS...): si falla, el
+        préstamo o la devolución ya hechos siguen siendo válidos. El fallo no
+        se esconde: queda en avisos_fallidos para que alguien lo revise. Es la
+        frontera con código ajeno, por eso aquí si se captura Exception.
+        """
+        try:
+            self._canal.enviar(destinatario, mensaje)
+        except Exception as error:
+            self.avisos_fallidos.append((destinatario, mensaje, str(error)))
+
+    def prestamos_activos_de(self, usuario: Usuario) -> list[Prestamo]:
+        """Préstamos de ese usuario que todavía no se han devuelto."""
+        return [p for p in self._prestamos
+                if p.usuario is usuario and p.activo]
+
+    def prestar(self, isbn: str, usuario: Usuario) -> Prestamo:
+        """Presta el material con ese ISBN y avisa por el canal.
+
+        Lanza MaterialNoEncontradoError, LimitePrestamosError o
+        SinEjemplaresError; en esos casos no queda nada a medias.
+        """
+        material = self._catalogo.buscar(isbn)
+        limite = usuario.limite_prestamos()
+        if len(self.prestamos_activos_de(usuario)) >= limite:
+            raise LimitePrestamosError(usuario, limite)
+        # primero lo que puede fallar; el estado cambia solo si todo salió bien
+        prestamo = Prestamo.registrar_hoy(material, usuario)
+        material.prestar()  # lanza SinEjemplaresError
+        self._prestamos.append(prestamo)
+        self._avisar(usuario.nombre,
+                     f"Préstamo de {material.titulo}: devolver el "
+                     f"{prestamo.fecha_devolucion_esperada}")
+        return prestamo
+
+    def devolver(self, prestamo: Prestamo, fecha_real: date | None = None) -> int:
+        """Registra la devolución, libera el ejemplar y cobra la multa.
+
+        Lanza PrestamoYaDevueltoError si el préstamo ya estaba cerrado.
+        """
+        if not prestamo.activo:
+            raise PrestamoYaDevueltoError(prestamo)
+        fecha_real = fecha_real or date.today()
+        # la política depende del tipo de usuario; sin política registrada
+        # (p. ej. el Investigador), no hay multa
+        politica = self._politicas.get(prestamo.usuario.tipo, SIN_MULTA)
+        multa = politica.calcular(prestamo.dias_retraso(fecha_real))
+        prestamo.registrar_devolucion(fecha_real)
+        prestamo.libro.devolver()
+        if multa > 0:
+            self._avisar(prestamo.usuario.nombre,
+                         f"Multa por {prestamo.libro.titulo}: ${multa}")
+        return multa
+
+    def __len__(self) -> int:
+        return len(self._catalogo)
+
+    def __str__(self) -> str:
+        activos = sum(1 for p in self._prestamos if p.activo)
+        return f"{self.nombre}: {len(self)} materiales, préstamos activos: {activos}"
+
+def procesar_solicitudes(biblioteca: Biblioteca,
+                         solicitudes: list[tuple[str, Usuario]]) -> dict:
+    """Procesa una lista de (isbn, usuario) sin detenerse ante un rechazo.
+
+    Devuelve un resumen con los intentos, los préstamos hechos y la lista de
+    solicitudes rechazadas con su motivo.
+    """
+    resumen: dict[str, Any] = {"intentos": 0, "prestados": 0, "rechazadas": []}
+    for isbn, usuario in solicitudes:
+        try:
+            biblioteca.prestar(isbn, usuario)
+        except (MaterialNoEncontradoError, SinEjemplaresError,
+                LimitePrestamosError) as error:
+            # solo los rechazos esperados del dominio: un TypeError o un bug
+            # no se esconde aquí, se propaga
+            resumen["rechazadas"].append((usuario.nombre, str(error)))
+        else:  # solo si prestar() no lanzó ninguna excepción
+            resumen["prestados"] += 1
+        finally:  # se cuenta cada intento, haya o no rechazo
+            resumen["intentos"] += 1
+    return resumen
+
+def devolver_con_retraso(bib: Biblioteca, isbn: str, usuario: Usuario,
+                         dias_tarde: int = 5) -> None:
+    """Presta y devuelve con retraso; muestra una sola linea con la multa."""
+    prestamo = bib.prestar(isbn, usuario)
+    tarde = prestamo.fecha_devolucion_esperada + timedelta(days=dias_tarde)
+    multa = bib.devolver(prestamo, tarde)
+    print(f"  {usuario.nombre:<12} {usuario.tipo:<12} "
+          f"{dias_tarde} días tarde -> multa ${multa}")
+
+def main() -> None:
+    """Demostración con los datos de la guía (cinco escenas)."""
+    # --- Datos de ejemplo (los mismos de la Práctica 4) ---
+    fisico = LibroFisico("Clean Code", "Robert C. Martin",
+                         "978-0132350884", 2, ubicacion="B-12")
+    digital = RecursoDigital("Fluent Python", "Luciano Ramalho",
+                             "978-1492056355", 5, formato="EPUB")
+    camila = Estudiante("Camila Ruiz", "1093812345")
+    luis = Docente("Luis Mora", "1093800001")
+    ana = Externo("Ana Gil", "1093800002")
+    marta = Investigador("Marta Ríos", "1093800003")
+
+    catalogo = Catalogo()
+    catalogo.agregar(fisico)
+    catalogo.agregar(digital)
+
+    # Políticas: la única tabla que cambia cuando cambian las reglas de multa.
+    politicas = {"estudiante": MultaPorDia(500),
+                 "docente": MultaConGracia(300, 3),
+                 "externo": MultaPorDia(1000)}
+
+    # Escena 1: las políticas, y una nueva sin tocar Biblioteca ni Usuario
+    print("== 1. Políticas de multa: lo que cobra cada una a 5 días ==")
+    for tipo, politica in politicas.items():
+        print(f"  {tipo:<11} ${politica.calcular(5)}")
+
+    class MultaConTope(PoliticaMulta):
+        """Política nueva: $400 por día con un tope de $4000."""
+
+        def calcular(self, dias_retraso: int) -> int:
+            return min(max(0, dias_retraso) * 400, 4000)
+
+    print(f"  MultaConTope con 30 días: ${MultaConTope().calcular(30)}")
+
+    # Escena 2: devoluciones con retraso, una política por tipo de usuario
+    print("== 2. Multa según el tipo de usuario ==")
+    bib = Biblioteca("Biblioteca Jorge Roa Martínez", catalogo,
+                     NotificadorCorreo(), politicas)
+    devolver_con_retraso(bib, fisico.isbn, camila)
+    devolver_con_retraso(bib, fisico.isbn, luis)
+    devolver_con_retraso(bib, digital.isbn, marta)
+
+    # Escena 3: época de exámenes, se cambia la política sin editar ninguna clase
+    print("== 3. Cambio de política en exámenes (estudiante: $800 por día) ==")
+    politicas["estudiante"] = MultaPorDia(800)
+    devolver_con_retraso(bib, fisico.isbn, camila)
+
+    # Escena 4: errores del dominio; procesar_solicitudes no se detiene
+    print("== 4. Rechazos del dominio ==")
+    correo = NotificadorCorreo()
+    bib_errores = Biblioteca("Biblioteca Jorge Roa Martínez", catalogo, correo,
+                             politicas)
+    solicitudes = [(digital.isbn, ana), (digital.isbn, ana), ("999", luis),
+                   (fisico.isbn, luis), (fisico.isbn, marta),
+                   (fisico.isbn, camila)]
+    resumen = procesar_solicitudes(bib_errores, solicitudes)
+    print(f"  Intentos: {resumen['intentos']} | prestados: {resumen['prestados']}"
+          f" | rechazadas: {len(resumen['rechazadas'])}"
+          f" | avisos en la bandeja: {len(correo.bandeja_salida)}")
+    for _, motivo in resumen["rechazadas"]:
+        print(f"      {motivo}")
+
+    print(f"  {luis.nombre} devuelve dos veces el mismo préstamo")
+    prestamo_luis = bib_errores.prestamos_activos_de(luis)[0]
+    for intento in (1, 2):
+        try:
+            bib_errores.devolver(prestamo_luis)
+        except BibliotecaError as error:
+            print(f"      intento {intento}: RECHAZADO: {error}")
+        else:
+            print(f"      intento {intento}: ACEPTADO")
+
+    # Escena 5: un dato inválido NO es un error del dominio
+    print("== 5. Dato inválido (ValueError, no es un error del dominio) ==")
+    try:
+        Estudiante("Pedro", "123")
+    except ValueError as error:
+        print(f"  ValueError: {error}")
+
+if __name__ == "__main__":
+    main()
